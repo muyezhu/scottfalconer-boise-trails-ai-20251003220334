@@ -1,0 +1,48 @@
+{
+  "segment_id": "700",
+  "segment_name": "36th Street Chute 1",
+  "statistics": {
+    "total_distance_mi": 5.12,
+    "total_elevation_ft": 0.0,
+    "estimated_time_min": 51.0,
+    "estimated_time_hours": 0.9,
+    "unique_segments": 3
+  },
+  "segments": [
+    {
+      "seg_id": "700",
+      "name": "36th Street Chute 1",
+      "length_mi": 0.74,
+      "elevation_ft": 0.0,
+      "kind": "trail"
+    },
+    {
+      "seg_id": "700",
+      "name": "36th Street Chute 1",
+      "length_mi": 0.74,
+      "elevation_ft": 0.0,
+      "kind": "trail"
+    },
+    {
+      "seg_id": "730",
+      "name": "CHBH Connector 1",
+      "length_mi": 0.81,
+      "elevation_ft": 0.0,
+      "kind": "trail"
+    },
+    {
+      "seg_id": "923",
+      "name": "Polecat Loop 5",
+      "length_mi": 1.42,
+      "elevation_ft": 0.0,
+      "kind": "trail"
+    },
+    {
+      "seg_id": "923",
+      "name": "Polecat Loop 5",
+      "length_mi": 1.42,
+      "elevation_ft": 0.0,
+      "kind": "trail"
+    }
+  ]
+}
