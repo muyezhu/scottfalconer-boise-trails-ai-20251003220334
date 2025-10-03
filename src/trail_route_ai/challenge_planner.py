@@ -2001,6 +2001,9 @@ def smooth_daily_plans(
     redundancy_threshold: float | None = None,
     debug_args: argparse.Namespace | None = None,
     strict_max_foot_road: bool = False,
+    optimizer_name: str = "greedy2opt",
+    postman_timeout: float = 30.0,
+    postman_max_odd: int = 40,
 ) -> None:
     """Fill underutilized days with any remaining clusters."""
 
@@ -2073,6 +2076,9 @@ def smooth_daily_plans(
             use_advanced_optimizer=use_advanced_optimizer,
             strict_max_foot_road=strict_max_foot_road,
             redundancy_threshold=redundancy_threshold,
+            optimizer_name=optimizer_name,
+            postman_timeout=postman_timeout,
+            postman_max_odd=postman_max_odd,
         )
         if not route_edges:
             continue
@@ -2184,6 +2190,9 @@ def force_schedule_remaining_clusters(
     redundancy_threshold: float | None = None,
     debug_args: argparse.Namespace | None = None,
     strict_max_foot_road: bool = False,
+    optimizer_name: str = "greedy2opt",
+    postman_timeout: float = 30.0,
+    postman_max_odd: int = 40,
 ) -> None:
     """Force schedule any remaining clusters ignoring daily budgets.
 
@@ -2286,6 +2295,9 @@ def force_schedule_remaining_clusters(
         redundancy_threshold=redundancy_threshold,
         debug_args=debug_args,
         strict_max_foot_road=strict_max_foot_road,
+        optimizer_name=optimizer_name,
+        postman_timeout=postman_timeout,
+        postman_max_odd=postman_max_odd,
     )
 
 
@@ -3344,6 +3356,11 @@ def main(argv=None):
         default=config_defaults.get("first_day_segment"),
     )
     parser.add_argument(
+        "--segment-id",
+        default=None,
+        help="Generate a single-day plan for a specific segment ID, ignoring other settings.",
+    )
+    parser.add_argument(
         "--force-recompute-apsp",
         action="store_true",
         default=False,
@@ -3439,6 +3456,11 @@ def main(argv=None):
     if end_date < start_date:
         parser.error("--end-date must not be before --start-date")
     num_days = (end_date - start_date).days + 1
+
+    if args.segment_id:
+        num_days = 1
+        args.remaining = args.segment_id
+        args.end_date = args.start_date
 
     budget = planner_utils.parse_time_budget(args.time)
 
@@ -3537,63 +3559,65 @@ def main(argv=None):
     process = psutil.Process(os.getpid()) # psutil should be imported
     logger.info(f"Memory before APSP calculation: {process.memory_info().rss / 1024 ** 2:.2f} MB")
 
-    if needs_apsp_recompute:
-        # num_apsp_workers = os.cpu_count() # Old line
-        num_apsp_workers = args.num_apsp_workers # New line
-        logger.info(f"Using {num_apsp_workers} workers for APSP pre-computation.")
-        rw_db_populate = None # To be assigned after potential clear
-        # Construct path for potential deletion/check
-        h_force = hashlib.sha1(cache_key.encode()).hexdigest()[:16]
-        db_path_to_manage = os.path.join(cache_utils.get_cache_dir(), f"dist_cache_db_{h_force}_db")
+    if not args.segment_id:
+        if needs_apsp_recompute:
+            # num_apsp_workers = os.cpu_count() # Old line
+            num_apsp_workers = args.num_apsp_workers # New line
+            logger.info(f"Using {num_apsp_workers} workers for APSP pre-computation.")
+            rw_db_populate = None # To be assigned after potential clear
+            # Construct path for potential deletion/check
+            h_force = hashlib.sha1(cache_key.encode()).hexdigest()[:16]
+            db_path_to_manage = os.path.join(cache_utils.get_cache_dir(), f"dist_cache_db_{h_force}_db")
 
-        if args.force_recompute_apsp: # This check is correctly placed
-            if os.path.exists(db_path_to_manage):
-                logger.info(f"Force recompute: Removing existing RocksDB directory: {db_path_to_manage}")
-                shutil.rmtree(db_path_to_manage) # shutil should be imported
+            if args.force_recompute_apsp: # This check is correctly placed
+                if os.path.exists(db_path_to_manage):
+                    logger.info(f"Force recompute: Removing existing RocksDB directory: {db_path_to_manage}")
+                    shutil.rmtree(db_path_to_manage) # shutil should be imported
 
-        rw_db_populate = cache_utils.open_rocksdb("dist_cache_db", cache_key, read_only=False)
-        if rw_db_populate is None:
-            # Ensure db_path_to_manage is defined for the error message, it is.
-            raise RuntimeError(f"Failed to open RocksDB for APSP writing at {db_path_to_manage}.")
+            rw_db_populate = cache_utils.open_rocksdb("dist_cache_db", cache_key, read_only=False)
+            if rw_db_populate is None:
+                # Ensure db_path_to_manage is defined for the error message, it is.
+                raise RuntimeError(f"Failed to open RocksDB for APSP writing at {db_path_to_manage}.")
 
-        # Ensure G is defined in this scope, and tqdm, logger, process, gc are available
-        nodes_for_apsp = list(G.nodes())
-        tasks = [(node, G) for node in nodes_for_apsp]
+            # Ensure G is defined in this scope, and tqdm, logger, process, gc are available
+            nodes_for_apsp = list(G.nodes())
+            tasks = [(node, G) for node in nodes_for_apsp]
 
-        # Added log message
-        logger.info(f"Starting parallel APSP computation with {num_apsp_workers} workers for {len(nodes_for_apsp)} nodes.")
-        with multiprocessing.Pool(
-            processes=num_apsp_workers,
-            initializer=worker_log_setup,
-            initargs=(log_queue,)
-        ) as pool:
-            with tqdm(total=len(nodes_for_apsp), desc="Pre-calculating APSP parts (RocksDB)", unit="node") as pbar:
-                for source_node_apsp, paths_dictionary in pool.imap_unordered(compute_dijkstra_for_node, tasks):
-                    cache_utils.save_rocksdb_cache(rw_db_populate, source_node_apsp, paths_dictionary)
-                    pbar.update(1)
-                    # Memory logging and gc.collect() might be less effective here due to multiple processes.
-                    # Consider logging memory periodically or after the pool finishes.
-                    # For now, we'll keep a simplified version or remove if too noisy/complex.
-                    if pbar.n % 100 == 0: # Log every 100 nodes processed
-                        mem_info_rss_mb = process.memory_info().rss / (1024**2)
-                        logger.info(f"Memory after processing batch for APSP: {mem_info_rss_mb:.2f} MB")
-                        gc.collect() # gc should be imported
+            # Added log message
+            logger.info(f"Starting parallel APSP computation with {num_apsp_workers} workers for {len(nodes_for_apsp)} nodes.")
+            with multiprocessing.Pool(
+                processes=num_apsp_workers,
+                initializer=worker_log_setup,
+                initargs=(log_queue,)
+            ) as pool:
+                with tqdm(total=len(nodes_for_apsp), desc="Pre-calculating APSP parts (RocksDB)", unit="node") as pbar:
+                    for source_node_apsp, paths_dictionary in pool.imap_unordered(compute_dijkstra_for_node, tasks):
+                        cache_utils.save_rocksdb_cache(rw_db_populate, source_node_apsp, paths_dictionary)
+                        pbar.update(1)
+                        # Memory logging and gc.collect() might be less effective here due to multiple processes.
+                        # Consider logging memory periodically or after the pool finishes.
+                        # For now, we'll keep a simplified version or remove if too noisy/complex.
+                        if pbar.n % 100 == 0: # Log every 100 nodes processed
+                            mem_info_rss_mb = process.memory_info().rss / (1024**2)
+                            logger.info(f"Memory after processing batch for APSP: {mem_info_rss_mb:.2f} MB")
+                            gc.collect() # gc should be imported
 
-        cache_utils.save_rocksdb_cache(rw_db_populate, "__APSP_SENTINEL_KEY__", True)
-        cache_utils.close_rocksdb(rw_db_populate)
-        logger.info("APSP re-computation complete. RocksDB populated and closed.")
+            cache_utils.save_rocksdb_cache(rw_db_populate, "__APSP_SENTINEL_KEY__", True)
+            cache_utils.close_rocksdb(rw_db_populate)
+            logger.info("APSP re-computation complete. RocksDB populated and closed.")
 
-    # After potential re-computation, open the DB for reading.
-    # If re-computation happened, this will open the newly populated DB.
-    # If not, it opens the existing valid DB.
-    path_cache_db_instance = cache_utils.open_rocksdb("dist_cache_db", cache_key, read_only=True)
-    if path_cache_db_instance is None:
-        # This is a critical failure if we can't open the DB after setup/check.
-        h_key = hashlib.sha1(cache_key.encode()).hexdigest()[:16] # For error message
-        db_path_final = os.path.join(cache_utils.get_cache_dir(), f"dist_cache_db_{h_key}_db")
-        raise RuntimeError(f"Failed to open RocksDB for reading at {db_path_final} after setup.")
-    logger.info("RocksDB cache for APSP is open for reading.")
+        # After potential re-computation, open the DB for reading.
+        # If re-computation happened, this will open the newly populated DB.
+        # If not, it opens the existing valid DB.
+        path_cache_db_instance = cache_utils.open_rocksdb("dist_cache_db", cache_key, read_only=True)
+        if path_cache_db_instance is None:
+            # This is a critical failure if we can't open the DB after setup/check.
+            h_key = hashlib.sha1(cache_key.encode()).hexdigest()[:16] # For error message
+            db_path_final = os.path.join(cache_utils.get_cache_dir(), f"dist_cache_db_{h_key}_db")
+            raise RuntimeError(f"Failed to open RocksDB for reading at {db_path_final} after setup.")
+        logger.info("RocksDB cache for APSP is open for reading.")
 
+    path_cache = path_cache_db_instance
 
     tracking = planner_utils.load_segment_tracking(
         os.path.join("config", "segment_tracking.json"), args.segments
@@ -3628,6 +3652,22 @@ def main(argv=None):
         args.grade,
         args.road_pace,
     )
+
+    if args.segment_id:
+        target_cluster = None
+        for cluster_edges, cluster_nodes in potential_macro_clusters:
+            if any(str(e.seg_id) == args.segment_id for e in cluster_edges):
+                target_cluster = (cluster_edges, cluster_nodes)
+                break
+        if target_cluster:
+            potential_macro_clusters = [target_cluster]
+            logger.info(f"Found and isolated cluster for segment_id: {args.segment_id}")
+            _cluster_edges, cluster_nodes_for_subgraph = target_cluster
+            G = G.subgraph(cluster_nodes_for_subgraph).copy()
+            logger.info(f"Built targeted routing graph with {G.number_of_nodes()} nodes and {G.number_of_edges()} edges.")
+        else:
+            logger.error(f"Could not find a cluster for segment_id: {args.segment_id}")
+            potential_macro_clusters = []
 
     # Further split any macro-clusters that appear too large for a single day's
     # budget.  The "cluster_segments" helper uses a spatial KMeans followed by
@@ -3736,7 +3776,7 @@ def main(argv=None):
             args.road_pace,
             args.max_foot_road,
             args.road_threshold,
-            path_cache_db_instance, # Changed from path_cache
+            path_cache,
             use_rpp=True,
             allow_connectors=args.allow_connector_trails,
             rpp_timeout=args.rpp_timeout,
@@ -3792,7 +3832,7 @@ def main(argv=None):
             args.road_pace,
             args.max_foot_road * 3,
             args.road_threshold,
-            path_cache_db_instance, # Changed from path_cache
+            path_cache,
             use_rpp=True,
             allow_connectors=args.allow_connector_trails,
             rpp_timeout=args.rpp_timeout,
@@ -3920,7 +3960,7 @@ def main(argv=None):
                     args.road_pace,
                     args.max_foot_road,
                     args.road_threshold,
-                    path_cache,
+                    path_cache_db_instance,
                     use_rpp=True,
                     allow_connectors=args.allow_connector_trails,
                     rpp_timeout=args.rpp_timeout,
@@ -3930,7 +3970,7 @@ def main(argv=None):
                     use_advanced_optimizer=args.use_advanced_optimizer,
                     strict_max_foot_road=args.strict_max_foot_road,
                     redundancy_threshold=args.redundancy_threshold,
-                    optimizer=args.optimizer,
+                    optimizer_name=args.optimizer,
                     postman_timeout=args.postman_timeout,
                     postman_max_odd=args.postman_max_odd,
                 )
@@ -4082,7 +4122,7 @@ def main(argv=None):
                     use_advanced_optimizer=args.use_advanced_optimizer,
                     strict_max_foot_road=args.strict_max_foot_road,
                     redundancy_threshold=args.redundancy_threshold,
-                    optimizer=args.optimizer,
+                    optimizer_name=args.optimizer,
                     postman_timeout=args.postman_timeout,
                     postman_max_odd=args.postman_max_odd,
                 )
@@ -4129,7 +4169,7 @@ def main(argv=None):
                             use_advanced_optimizer=args.use_advanced_optimizer,
                             strict_max_foot_road=args.strict_max_foot_road,
                             redundancy_threshold=args.redundancy_threshold,
-                            optimizer=args.optimizer,
+                            optimizer_name=args.optimizer,
                             postman_timeout=args.postman_timeout,
                             postman_max_odd=args.postman_max_odd,
                         )
@@ -4354,7 +4394,7 @@ def main(argv=None):
                         use_advanced_optimizer=args.use_advanced_optimizer,
                         strict_max_foot_road=args.strict_max_foot_road,
                         redundancy_threshold=args.redundancy_threshold,
-            optimizer_name=args.optimizer,
+                        optimizer_name=args.optimizer,
                         postman_timeout=args.postman_timeout,
                         postman_max_odd=args.postman_max_odd,
                     )
@@ -4434,127 +4474,134 @@ def main(argv=None):
                 challenge_ids=current_challenge_segment_ids,
             )
 
-    # Smooth the schedule if we have lightly used days and remaining clusters
-    segments_in_unplanned_before_smooth = set()
-    mileage_in_unplanned_before_smooth = 0.0
-    temp_seen_ids_for_mileage_log_smooth = set()
-    for cluster_info_smooth in unplanned_macro_clusters:
-        for edge_smooth in cluster_info_smooth.edges:
-            if edge_smooth.seg_id is not None:
-                segments_in_unplanned_before_smooth.add(str(edge_smooth.seg_id))
-                if str(edge_smooth.seg_id) not in temp_seen_ids_for_mileage_log_smooth:
-                    mileage_in_unplanned_before_smooth += edge_smooth.length_mi
-                    temp_seen_ids_for_mileage_log_smooth.add(str(edge_smooth.seg_id))
-    debug_log(
-        args,
-        f"Before first smooth_daily_plans: {len(unplanned_macro_clusters)} clusters remain, with {len(segments_in_unplanned_before_smooth)} unique segment IDs, totaling {mileage_in_unplanned_before_smooth:.2f} mi.",
-    )
-
-    smooth_daily_plans(
-        daily_plans,
-        unplanned_macro_clusters,
-        daily_budget_minutes,
-        G,
-        args.pace,
-        args.grade,
-        args.road_pace,
-        args.max_foot_road,
-        args.road_threshold,
-        path_cache,
-        allow_connector_trails=args.allow_connector_trails,
-        rpp_timeout=args.rpp_timeout,
-        road_graph=road_graph_for_drive,
-        average_driving_speed_mph=args.average_driving_speed_mph,
-        home_coord=home_coord,
-        spur_length_thresh=args.spur_length_thresh,
-        spur_road_bonus=args.spur_road_bonus,
-        use_advanced_optimizer=args.use_advanced_optimizer,
-        redundancy_threshold=args.redundancy_threshold,
-        debug_args=args,
-        strict_max_foot_road=args.strict_max_foot_road,
-    )
-
-    # Force insert any remaining clusters even if it exceeds the budget
-    segments_in_unplanned_before_force = set()
-    mileage_in_unplanned_before_force = 0.0
-    temp_seen_ids_for_mileage_log_force = set()
-    for cluster_info_force in unplanned_macro_clusters:
-        for edge_force in cluster_info_force.edges:
-            if edge_force.seg_id is not None:
-                segments_in_unplanned_before_force.add(str(edge_force.seg_id))
-                if str(edge_force.seg_id) not in temp_seen_ids_for_mileage_log_force:
-                    mileage_in_unplanned_before_force += edge_force.length_mi
-                    temp_seen_ids_for_mileage_log_force.add(str(edge_force.seg_id))
-    debug_log(
-        args,
-        f"Before force_schedule_remaining_clusters: {len(unplanned_macro_clusters)} clusters remain, with {len(segments_in_unplanned_before_force)} unique segment IDs, totaling {mileage_in_unplanned_before_force:.2f} mi.",
-    )
-
-    force_schedule_remaining_clusters(
-        daily_plans,
-        unplanned_macro_clusters,
-        daily_budget_minutes,
-        G,
-        args.pace,
-        args.grade,
-        args.road_pace,
-        args.max_foot_road,
-        args.road_threshold,
-        path_cache,
-        allow_connector_trails=args.allow_connector_trails,
-        rpp_timeout=args.rpp_timeout,
-        road_graph=road_graph_for_drive,
-        average_driving_speed_mph=args.average_driving_speed_mph,
-        home_coord=home_coord,
-        spur_length_thresh=args.spur_length_thresh,
-        spur_road_bonus=args.spur_road_bonus,
-        use_advanced_optimizer=args.use_advanced_optimizer,
-        redundancy_threshold=args.redundancy_threshold,
-        debug_args=args,
-        strict_max_foot_road=args.strict_max_foot_road,
-    )
-
-    # Increase all budgets evenly if any day is now over budget
-    if even_out_budgets(daily_plans, daily_budget_minutes) > 0:
-        update_plan_notes(daily_plans, daily_budget_minutes)
-
-    # After smoothing, ensure all segments have been scheduled. If any
-    # clusters remain unscheduled the plan is infeasible.
-    if unplanned_macro_clusters:
-        overall_routing_status_ok = False  # Set status to False if clusters remain
-        remaining_ids: Set[str] = set()
-        for cluster in unplanned_macro_clusters:
-            for seg in cluster.edges:
-                if seg.seg_id is not None:
-                    remaining_ids.add(str(seg.seg_id))
-
-        unscheduled_mileage = 0.0
-        segment_lengths_lookup = {
-            str(seg.seg_id): seg.length_mi
-            for seg in all_trail_segments
-            if seg.seg_id is not None
-        }
-        for seg_id_str in remaining_ids:
-            unscheduled_mileage += segment_lengths_lookup.get(seg_id_str, 0.0)
-
+    if not args.segment_id:
+        # Smooth the schedule if we have lightly used days and remaining clusters
+        segments_in_unplanned_before_smooth = set()
+        mileage_in_unplanned_before_smooth = 0.0
+        temp_seen_ids_for_mileage_log_smooth = set()
+        for cluster_info_smooth in unplanned_macro_clusters:
+            for edge_smooth in cluster_info_smooth.edges:
+                if edge_smooth.seg_id is not None:
+                    segments_in_unplanned_before_smooth.add(str(edge_smooth.seg_id))
+                    if str(edge_smooth.seg_id) not in temp_seen_ids_for_mileage_log_smooth:
+                        mileage_in_unplanned_before_smooth += edge_smooth.length_mi
+                        temp_seen_ids_for_mileage_log_smooth.add(str(edge_smooth.seg_id))
         debug_log(
             args,
-            f"Final unscheduled segments: {len(remaining_ids)} unique segment IDs, Total unique mileage of these segments: {unscheduled_mileage:.2f} mi. IDs: {', '.join(sorted(list(remaining_ids)))}",
+            f"Before first smooth_daily_plans: {len(unplanned_macro_clusters)} clusters remain, with {len(segments_in_unplanned_before_smooth)} unique segment IDs, totaling {mileage_in_unplanned_before_smooth:.2f} mi.",
         )
 
-        avg_hours = (
-            sum(daily_budget_minutes.values()) / len(daily_budget_minutes) / 60.0
-            if daily_budget_minutes
-            else 0.0
+        smooth_daily_plans(
+            daily_plans,
+            unplanned_macro_clusters,
+            daily_budget_minutes,
+            G,
+            args.pace,
+            args.grade,
+            args.road_pace,
+            args.max_foot_road,
+            args.road_threshold,
+            path_cache,
+            allow_connector_trails=args.allow_connector_trails,
+            rpp_timeout=args.rpp_timeout,
+            road_graph=road_graph_for_drive,
+            average_driving_speed_mph=args.average_driving_speed_mph,
+            home_coord=home_coord,
+            spur_length_thresh=args.spur_length_thresh,
+            spur_road_bonus=args.spur_road_bonus,
+            use_advanced_optimizer=args.use_advanced_optimizer,
+            redundancy_threshold=args.redundancy_threshold,
+            debug_args=args,
+            strict_max_foot_road=args.strict_max_foot_road,
+            optimizer_name=args.optimizer,
+            postman_timeout=args.postman_timeout,
+            postman_max_odd=args.postman_max_odd,
         )
-        tqdm_msg = (
-            f"With {avg_hours:.1f} hours/day from {start_date} to {end_date}, "
-            "it's impossible to complete all trails. Extend the timeframe or "
-            "increase daily budget."
+
+        # Force insert any remaining clusters even if it exceeds the budget
+        segments_in_unplanned_before_force = set()
+        mileage_in_unplanned_before_force = 0.0
+        temp_seen_ids_for_mileage_log_force = set()
+        for cluster_info_force in unplanned_macro_clusters:
+            for edge_force in cluster_info_force.edges:
+                if edge_force.seg_id is not None:
+                    segments_in_unplanned_before_force.add(str(edge_force.seg_id))
+                    if str(edge_force.seg_id) not in temp_seen_ids_for_mileage_log_force:
+                        mileage_in_unplanned_before_force += edge_force.length_mi
+                        temp_seen_ids_for_mileage_log_force.add(str(edge_force.seg_id))
+        debug_log(
+            args,
+            f"Before force_schedule_remaining_clusters: {len(unplanned_macro_clusters)} clusters remain, with {len(segments_in_unplanned_before_force)} unique segment IDs, totaling {mileage_in_unplanned_before_force:.2f} mi.",
         )
-        if remaining_ids:
-            tqdm_msg += f" Failed to schedule {len(remaining_ids)} unique segments ({unscheduled_mileage:.2f} mi). See debug log for IDs."
-        tqdm.write(tqdm_msg, file=sys.stderr)
+
+        force_schedule_remaining_clusters(
+            daily_plans,
+            unplanned_macro_clusters,
+            daily_budget_minutes,
+            G,
+            args.pace,
+            args.grade,
+            args.road_pace,
+            args.max_foot_road,
+            args.road_threshold,
+            path_cache,
+            allow_connector_trails=args.allow_connector_trails,
+            rpp_timeout=args.rpp_timeout,
+            road_graph=road_graph_for_drive,
+            average_driving_speed_mph=args.average_driving_speed_mph,
+            home_coord=home_coord,
+            spur_length_thresh=args.spur_length_thresh,
+            spur_road_bonus=args.spur_road_bonus,
+            use_advanced_optimizer=args.use_advanced_optimizer,
+            redundancy_threshold=args.redundancy_threshold,
+            debug_args=args,
+            strict_max_foot_road=args.strict_max_foot_road,
+            optimizer_name=args.optimizer,
+            postman_timeout=args.postman_timeout,
+            postman_max_odd=args.postman_max_odd,
+        )
+
+        # Increase all budgets evenly if any day is now over budget
+        if even_out_budgets(daily_plans, daily_budget_minutes) > 0:
+            update_plan_notes(daily_plans, daily_budget_minutes)
+
+        # After smoothing, ensure all segments have been scheduled. If any
+        # clusters remain unscheduled the plan is infeasible.
+        if unplanned_macro_clusters:
+            overall_routing_status_ok = False  # Set status to False if clusters remain
+            remaining_ids: Set[str] = set()
+            for cluster in unplanned_macro_clusters:
+                for seg in cluster.edges:
+                    if seg.seg_id is not None:
+                        remaining_ids.add(str(seg.seg_id))
+
+            unscheduled_mileage = 0.0
+            segment_lengths_lookup = {
+                str(seg.seg_id): seg.length_mi
+                for seg in all_trail_segments
+                if seg.seg_id is not None
+            }
+            for seg_id_str in remaining_ids:
+                unscheduled_mileage += segment_lengths_lookup.get(seg_id_str, 0.0)
+
+            debug_log(
+                args,
+                f"Final unscheduled segments: {len(remaining_ids)} unique segment IDs, Total unique mileage of these segments: {unscheduled_mileage:.2f} mi. IDs: {', '.join(sorted(list(remaining_ids)))}",
+            )
+
+            avg_hours = (
+                sum(daily_budget_minutes.values()) / len(daily_budget_minutes) / 60.0
+                if daily_budget_minutes
+                else 0.0
+            )
+            tqdm_msg = (
+                f"With {avg_hours:.1f} hours/day from {start_date} to {end_date}, "
+                "it's impossible to complete all trails. Extend the timeframe or "
+                "increase daily budget."
+            )
+            if remaining_ids:
+                tqdm_msg += f" Failed to schedule {len(remaining_ids)} unique segments ({unscheduled_mileage:.2f} mi). See debug log for IDs."
+            tqdm.write(tqdm_msg, file=sys.stderr)
 
     # Verify that all current_challenge_segment_ids are actually scheduled
     scheduled_segment_ids: Set[str] = set()
